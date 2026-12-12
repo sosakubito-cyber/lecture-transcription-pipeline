@@ -1,19 +1,13 @@
 # 高精度講義書き起こしパイプライン
 
-このプロジェクトでは、90分講義音声を以下の3系統で比較できます。
+90分の講義を[5方式で比較](README.md)できます。以下の例では、プロジェクトのルートから実行し、`audio/lecture.wav` を比較したい音声に置き換えてください。
 
-- OpenAI `gpt-4o-transcribe` + 用語プロンプト + 任意のLLM後処理
-- Deepgram `nova-3`
-- RTX 5090などのCUDA GPU上の `faster-whisper`
-- Google Cloud Speech-to-Text V2 `chirp_3`
-
-出力はすべて `txt` / `srt` / `json` です。OpenAI `gpt-4o-transcribe` は詳細タイムスタンプを返さないため、SRTはチャンク単位の概算タイムスタンプになります。精密なSRTが必要な場合は、RTXローカルまたはGoogle STTの出力を使ってください。
+各方式で本文（TXT）、字幕（SRT）、比較用データ（JSON）を保存します。全文を処理するときは `--input-mode full --audio audio/lecture.wav` を指定します。
 
 ## 1. 代表区間を作る
 
 ```bash
-cd ~/Documents/音声書き写しプロジェクト
-python3 high_accuracy_transcribe.py make-samples
+python3 high_accuracy_transcribe.py make-samples --audio audio/lecture.wav
 ```
 
 既定では、冒頭5分、中盤5分、終盤5分を `high_accuracy_runs/samples/` にWAVで作成します。
@@ -34,7 +28,7 @@ python3 high_accuracy_transcribe.py openai \
 
 ```bash
 python3 high_accuracy_transcribe.py openai \
-  --input-mode full \
+  --input-mode full --audio audio/lecture.wav \
   --output-prefix high_accuracy_runs/openai/openai_gpt4o_full \
   --postprocess \
   --use-previous-context
@@ -61,7 +55,7 @@ python3 high_accuracy_transcribe.py deepgram \
 
 ```bash
 python3 high_accuracy_transcribe.py deepgram \
-  --input-mode full \
+  --input-mode full --audio audio/lecture.wav \
   --output-prefix high_accuracy_runs/deepgram/deepgram_nova3_full \
   --model nova-3 \
   --language ja
@@ -115,15 +109,28 @@ python3 high_accuracy_transcribe.py google \
   --dynamic-batch
 ```
 
-## 6. 比較レポートを作る
+## 6. Gemini で比較する
+
+`GEMINI_API_KEY` を設定して実行します。
+
+```bash
+python3 high_accuracy_transcribe.py gemini \
+  --input-mode samples \
+  --output-prefix high_accuracy_runs/gemini/gemini_samples
+```
+
+## 7. 比較レポートを作る
+
+実行した方式のJSONだけを指定してください。
 
 ```bash
 python3 high_accuracy_transcribe.py report \
   --jsons \
-    high_accuracy_runs/openai_gpt4o_samples.json \
+    high_accuracy_runs/openai/openai_gpt4o_samples.json \
     high_accuracy_runs/deepgram/deepgram_nova3_samples.json \
     high_accuracy_runs/local/local_large_v3_samples.json \
     high_accuracy_runs/google/google_chirp3_samples.json \
+    high_accuracy_runs/gemini/gemini_samples.json \
   --output high_accuracy_runs/reports/comparison_report.md
 ```
 

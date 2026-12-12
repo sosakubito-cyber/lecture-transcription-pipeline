@@ -7,15 +7,52 @@ import json
 import math
 import os
 import re
-import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
 import wave
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Iterable
+from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict
+
+if TYPE_CHECKING:
+    import numpy as np
+    from numpy.typing import NDArray
+
+    Audio = NDArray[np.float32]
+
+
+class Span(TypedDict):
+    start: float
+    end: float
+
+
+class AudioInput(Span):
+    name: str
+    path: Path
+
+
+class ChunkSpec(Span):
+    name: str
+    start_sample: int
+    end_sample: int
+
+
+class Segment(Span):
+    text: str
+
+
+class Transcript(TypedDict):
+    text: str
+    timestamp_source: Literal["chunk", "word", "segment", "google_result"]
+    segments: NotRequired[list[Segment]]
+    raw_text: NotRequired[str]
+    raw_response: NotRequired[dict[str, Any]]
+    gcs_uri: NotRequired[str]
+    language: NotRequired[str | None]
+    language_probability: NotRequired[float | None]
 
 
 DEFAULT_AUDIO = (
@@ -77,43 +114,40 @@ POSTPROCESS_SYSTEM_PROMPT = """\
 
 
 def fmt_ts(seconds: float, sep: str = ".") -> str:
-    seconds = max(0.0, float(seconds))
-    h = int(seconds // 3600)
-    m = int((seconds % 3600) // 60)
-    s = int(seconds % 60)
-    ms = int(round((seconds - int(seconds)) * 1000))
-    if ms == 1000:
-        s += 1
-        ms = 0
+    total_ms = round(max(0.0, seconds) * 1000)
+    seconds_whole, ms = divmod(total_ms, 1000)
+    minutes, s = divmod(seconds_whole, 60)
+    h, m = divmod(minutes, 60)
     return f"{h:02d}:{m:02d}:{s:02d}{sep}{ms:03d}"
 
 
 def parse_time(value: str | float | int) -> float:
-    if isinstance(value, (int, float)):
-        return float(value)
-    text = value.strip()
-    if ":" not in text:
-        return float(text)
-    parts = [float(p) for p in text.split(":")]
-    if len(parts) == 2:
-        return parts[0] * 60 + parts[1]
-    if len(parts) == 3:
-        return parts[0] * 3600 + parts[1] * 60 + parts[2]
-    raise ValueError(f"Invalid timestamp: {value}")
+    parts = str(value).strip().split(":")
+    if len(parts) > 3:
+        raise ValueError(f"Invalid timestamp: {value}")
+    seconds = 0.0
+    for part in parts:
+        seconds = seconds * 60 + float(part)
+    if not math.isfinite(seconds):
+        raise ValueError(f"Invalid timestamp: {value}")
+    return seconds
 
 
-def safe_name(name: str) -> str:
-    return re.sub(r"[^0-9A-Za-z_.-]+", "_", name).strip("_")
+def audio_seconds(value: str | float) -> float:
+    seconds = float(value)
+    if not math.isfinite(seconds) or seconds < 1 / SAMPLE_RATE:
+        raise ValueError("Duration must span at least one audio sample")
+    return seconds
 
 
-def decode_audio_16k(path: Path) -> np.ndarray:
+def decode_audio_16k(path: Path) -> Audio:
     import numpy as np
-    from faster_whisper.audio import decode_audio
+    from faster_whisper.audio import decode_audio  # type: ignore[import-untyped]
 
-    return decode_audio(str(path), sampling_rate=SAMPLE_RATE).astype(np.float32)
+    return np.asarray(decode_audio(str(path), sampling_rate=SAMPLE_RATE), dtype=np.float32)
 
 
-def write_wav(path: Path, audio: np.ndarray, sample_rate: int = SAMPLE_RATE) -> None:
+def write_wav(path: Path, audio: Audio, sample_rate: int = SAMPLE_RATE) -> None:
     import numpy as np
 
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -126,12 +160,8 @@ def write_wav(path: Path, audio: np.ndarray, sample_rate: int = SAMPLE_RATE) -> 
         out.writeframes(pcm16.tobytes())
 
 
-def wav_size_bytes(seconds: float, sample_rate: int = SAMPLE_RATE) -> int:
-    return 44 + int(seconds * sample_rate) * 2
-
-
 def find_quiet_boundary(
-    audio: np.ndarray,
+    audio: Audio,
     target_sample: int,
     *,
     search_radius_seconds: float = 15.0,
@@ -146,42 +176,34 @@ def find_quiet_boundary(
     if hi <= lo:
         return max(0, min(len(audio), target_sample))
 
-    best_i = target_sample
-    best_energy = math.inf
-    for i in range(lo, hi, frame):
-        chunk = audio[i : i + frame]
-        energy = float(np.mean(np.abs(chunk)))
-        if energy < best_energy:
-            best_energy = energy
-            best_i = i
-    return best_i
+    # Keep the same frame starts as range(lo, hi, frame), including the last full frame.
+    count = (hi - lo + frame - 1) // frame
+    frames = audio[lo : lo + count * frame].reshape(count, frame)
+    return lo + int(np.abs(frames).mean(axis=1).argmin()) * frame
 
 
 def chunk_specs(
-    audio: np.ndarray,
+    audio: Audio,
     *,
     chunk_seconds: float,
     quiet_boundaries: bool,
     max_bytes: int = OPENAI_MAX_UPLOAD_BYTES,
-) -> list[dict[str, Any]]:
-    max_seconds = (max_bytes - 44) / (SAMPLE_RATE * 2)
-    chunk_seconds = min(chunk_seconds, max_seconds)
-    specs: list[dict[str, Any]] = []
+) -> list[ChunkSpec]:
+    max_samples = (max_bytes - 44) // 2  # WAV header and 16-bit mono PCM
+    if max_samples < 1:
+        raise ValueError("WAV byte limit cannot hold a single sample")
+    step = int(min(audio_seconds(chunk_seconds), max_samples / SAMPLE_RATE) * SAMPLE_RATE)
+    specs: list[ChunkSpec] = []
     start = 0
-    idx = 1
-    min_chunk = int(60 * SAMPLE_RATE)
     while start < len(audio):
-        target = min(len(audio), start + int(chunk_seconds * SAMPLE_RATE))
-        if target < len(audio) and quiet_boundaries:
-            boundary = find_quiet_boundary(audio, target)
-            if boundary <= start + min_chunk:
-                boundary = target
-        else:
-            boundary = target
-        end = min(len(audio), boundary)
+        end = min(start + step, len(audio))
+        if quiet_boundaries and end < len(audio):
+            boundary = find_quiet_boundary(audio, end)
+            if boundary > start + 60 * SAMPLE_RATE:
+                end = min(boundary, start + max_samples)
         specs.append(
             {
-                "name": f"chunk_{idx:03d}",
+                "name": f"chunk_{len(specs) + 1:03d}",
                 "start": start / SAMPLE_RATE,
                 "end": end / SAMPLE_RATE,
                 "start_sample": start,
@@ -189,7 +211,6 @@ def chunk_specs(
             }
         )
         start = end
-        idx += 1
     return specs
 
 
@@ -214,7 +235,7 @@ def write_sample_set(args: argparse.Namespace) -> None:
         "audio": str(args.audio),
         "duration": duration,
         "sample_seconds": sample_seconds,
-        "created_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "created_at": dt.datetime.now(dt.UTC).isoformat(),
         "samples": [],
     }
 
@@ -224,9 +245,7 @@ def write_sample_set(args: argparse.Namespace) -> None:
         name = names[i] if i < len(names) else f"sample_{i + 1}"
         wav_path = outdir / f"{i + 1:02d}_{name}_{fmt_ts(start).replace(':', '-')}.wav"
         write_wav(wav_path, audio[int(start * SAMPLE_RATE) : int(end * SAMPLE_RATE)])
-        manifest["samples"].append(
-            {"name": name, "start": start, "end": end, "path": str(wav_path)}
-        )
+        manifest["samples"].append({"name": name, "start": start, "end": end, "path": str(wav_path)})
         print(f"Wrote {wav_path} ({fmt_ts(start)}-{fmt_ts(end)})")
 
     with (outdir / "manifest.json").open("w", encoding="utf-8") as f:
@@ -234,23 +253,12 @@ def write_sample_set(args: argparse.Namespace) -> None:
     print(f"Wrote {outdir / 'manifest.json'}")
 
 
-def load_sample_manifest(samples_dir: Path) -> list[dict[str, Any]]:
-    manifest_path = samples_dir / "manifest.json"
-    with manifest_path.open(encoding="utf-8") as f:
-        manifest = json.load(f)
-    return manifest["samples"]
-
-
-def audio_inputs(args: argparse.Namespace, work_dir: Path) -> list[dict[str, Any]]:
+def audio_inputs(args: argparse.Namespace) -> list[AudioInput]:
     if args.input_mode == "samples":
+        manifest = json.loads((args.samples_dir / "manifest.json").read_text(encoding="utf-8"))
         return [
-            {
-                "name": sample["name"],
-                "path": Path(sample["path"]),
-                "start": float(sample["start"]),
-                "end": float(sample["end"]),
-            }
-            for sample in load_sample_manifest(args.samples_dir)
+            AudioInput(name=s["name"], path=Path(s["path"]), start=float(s["start"]), end=float(s["end"]))
+            for s in manifest["samples"]
         ]
 
     audio = decode_audio_16k(args.audio)
@@ -259,88 +267,31 @@ def audio_inputs(args: argparse.Namespace, work_dir: Path) -> list[dict[str, Any
         chunk_seconds=args.chunk_seconds,
         quiet_boundaries=not args.no_quiet_boundaries,
     )
-    chunks_dir = work_dir / "chunks"
-    chunks_dir.mkdir(parents=True, exist_ok=True)
-    inputs = []
+    prefix: Path = args.output_prefix
+    chunks_dir = prefix.parent / f"{prefix.name}_work" / "chunks"
+    inputs: list[AudioInput] = []
     for spec in specs:
         wav_path = chunks_dir / f"{spec['name']}_{fmt_ts(spec['start']).replace(':', '-')}.wav"
         write_wav(wav_path, audio[spec["start_sample"] : spec["end_sample"]])
-        inputs.append(
-            {
-                "name": spec["name"],
-                "path": wav_path,
-                "start": spec["start"],
-                "end": spec["end"],
-            }
-        )
+        inputs.append(AudioInput(name=spec["name"], path=wav_path, start=spec["start"], end=spec["end"]))
     return inputs
 
 
-def multipart_post(
-    url: str,
-    *,
-    api_key: str,
-    fields: dict[str, str],
-    file_field: str,
-    file_path: Path,
-) -> bytes:
-    boundary = f"----codex-{uuid.uuid4().hex}"
-    body = bytearray()
-
-    def add_text(name: str, value: str) -> None:
-        body.extend(f"--{boundary}\r\n".encode())
-        body.extend(f'Content-Disposition: form-data; name="{name}"\r\n\r\n'.encode())
-        body.extend(str(value).encode("utf-8"))
-        body.extend(b"\r\n")
-
-    for key, value in fields.items():
-        add_text(key, value)
-
-    body.extend(f"--{boundary}\r\n".encode())
-    body.extend(
-        (
-            f'Content-Disposition: form-data; name="{file_field}"; '
-            f'filename="{file_path.name}"\r\n'
-            "Content-Type: audio/wav\r\n\r\n"
-        ).encode()
-    )
-    body.extend(file_path.read_bytes())
-    body.extend(b"\r\n")
-    body.extend(f"--{boundary}--\r\n".encode())
-
-    request = urllib.request.Request(
-        url,
-        data=bytes(body),
-        method="POST",
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": f"multipart/form-data; boundary={boundary}",
-        },
-    )
+def post(
+    provider: str, url: str, body: bytes | dict[str, Any], headers: dict[str, str], timeout: int = 600
+) -> dict[str, Any]:
+    if isinstance(body, dict):
+        headers["Content-Type"] = "application/json"
+        body = json.dumps(body, ensure_ascii=False).encode()
+    request = urllib.request.Request(url, data=body, headers=headers)
     try:
-        with urllib.request.urlopen(request, timeout=600) as response:
-            return response.read()
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            data = json.load(response)
     except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"OpenAI API request failed: HTTP {exc.code}: {detail}") from exc
-
-
-def json_post(url: str, *, api_key: str, payload: dict[str, Any]) -> dict[str, Any]:
-    request = urllib.request.Request(
-        url,
-        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-        method="POST",
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-        },
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=600) as response:
-            return json.loads(response.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"OpenAI API request failed: HTTP {exc.code}: {detail}") from exc
+        raise RuntimeError(f"{provider} API request failed: HTTP {exc.code}") from exc
+    if not isinstance(data, dict):
+        raise RuntimeError(f"{provider} returned an invalid JSON response")
+    return data
 
 
 def load_gemini_api_key(pdf_path: Path | None) -> str:
@@ -349,12 +300,10 @@ def load_gemini_api_key(pdf_path: Path | None) -> str:
         return key.strip()
     if pdf_path and pdf_path.exists():
         key_prefix = b"AI" + b"za"
-        matches = re.findall(key_prefix + rb"[0-9A-Za-z_-]{20,}", pdf_path.read_bytes())
+        matches: list[bytes] = re.findall(key_prefix + rb"[0-9A-Za-z_-]{20,}", pdf_path.read_bytes())
         if matches:
             return matches[0].decode("ascii")
-    raise SystemExit(
-        "Gemini API key not found. Set GEMINI_API_KEY or pass --api-key-pdf."
-    )
+    raise SystemExit("Gemini API key not found. Set GEMINI_API_KEY or pass --api-key-pdf.")
 
 
 def load_deepgram_api_key(key_path: Path | None) -> str:
@@ -369,9 +318,7 @@ def load_deepgram_api_key(key_path: Path | None) -> str:
             line = line.strip()
             if line and not line.startswith("#"):
                 return line
-    raise SystemExit(
-        "Deepgram API key not found. Set DEEPGRAM_API_KEY or pass --api-key-file."
-    )
+    raise SystemExit("Deepgram API key not found. Set DEEPGRAM_API_KEY or pass --api-key-file.")
 
 
 def deepgram_transcribe_file(
@@ -392,29 +339,21 @@ def deepgram_transcribe_file(
     ]
     params.extend(("keyterm", term) for term in keyterms if term.strip())
     url = "https://api.deepgram.com/v1/listen?" + urllib.parse.urlencode(params)
-    request = urllib.request.Request(
+    return post(
+        "Deepgram",
         url,
-        data=path.read_bytes(),
-        method="POST",
-        headers={
-            "Authorization": f"Token {api_key}",
-            "Content-Type": "audio/wav",
-        },
+        path.read_bytes(),
+        {"Authorization": f"Token {api_key}", "Content-Type": "audio/wav"},
+        timeout=900,
     )
-    try:
-        with urllib.request.urlopen(request, timeout=900) as response:
-            return json.loads(response.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"Deepgram API request failed: HTTP {exc.code}: {detail}") from exc
 
 
 def deepgram_extract_alternative(data: dict[str, Any]) -> dict[str, Any]:
     channels = data.get("results", {}).get("channels") or []
-    if not channels:
-        return {}
-    alternatives = channels[0].get("alternatives") or []
-    return alternatives[0] if alternatives else {}
+    if not channels or not channels[0].get("alternatives"):
+        raise RuntimeError("Deepgram returned no alternatives")
+    alternative: dict[str, Any] = channels[0]["alternatives"][0]
+    return alternative
 
 
 def segments_from_deepgram_words(
@@ -425,47 +364,33 @@ def segments_from_deepgram_words(
     fallback_text: str,
     joiner: str = " ",
     max_segment_seconds: float = 20.0,
-) -> list[dict[str, Any]]:
-    if not words:
-        text = fallback_text.strip()
-        return [{"start": chunk_start, "end": chunk_end, "text": text}] if text else []
-
-    segments = []
-    current_words: list[str] = []
-    current_start: float | None = None
-    current_end = chunk_start
-
+) -> list[Segment]:
+    segments: list[Segment] = []
+    tokens: list[str] = []
+    start = end = chunk_start
+    length = 0
     for word in words:
         token = str(word.get("punctuated_word") or word.get("word") or "").strip()
         if not token:
             continue
-        start = chunk_start + float(word.get("start") or 0.0)
-        end = chunk_start + float(word.get("end") or word.get("start") or 0.0)
-        if current_start is None:
-            current_start = start
-        current_words.append(token)
-        current_end = max(end, current_end)
-        duration = current_end - current_start
-        sentence_end = token.endswith((".", "?", "!", "。", "？", "！"))
-        if sentence_end or duration >= max_segment_seconds or len("".join(current_words)) >= 140:
-            segments.append(
-                {
-                    "start": current_start,
-                    "end": max(current_end, current_start + 0.1),
-                    "text": joiner.join(current_words).strip(),
-                }
-            )
-            current_words = []
-            current_start = None
+        if not tokens:
+            start = chunk_start + float(word.get("start") or 0.0)
+        end = max(end, chunk_start + float(word.get("end") or word.get("start") or 0.0))
+        tokens.append(token)
+        length += len(token)
+        if (
+            token.endswith((".", "?", "!", "。", "？", "！"))
+            or end - start >= max_segment_seconds
+            or length >= 140
+        ):
+            segments.append(Segment(start=start, end=max(end, start + 0.1), text=joiner.join(tokens)))
+            tokens.clear()
+            length = 0
 
-    if current_words and current_start is not None:
-        segments.append(
-            {
-                "start": current_start,
-                "end": max(current_end, current_start + 0.1),
-                "text": joiner.join(current_words).strip(),
-            }
-        )
+    if tokens:
+        segments.append(Segment(start=start, end=max(end, start + 0.1), text=joiner.join(tokens)))
+    if not segments and fallback_text.strip():
+        segments.append(Segment(start=chunk_start, end=chunk_end, text=fallback_text.strip()))
     return segments
 
 
@@ -475,13 +400,9 @@ def gemini_generate_audio_text(
     api_key: str,
     model: str,
     prompt: str,
-    previous_text: str,
 ) -> str:
     audio_b64 = base64.b64encode(path.read_bytes()).decode("ascii")
-    full_prompt = prompt
-    if previous_text:
-        full_prompt += "\n直前の書き起こし文脈:\n" + previous_text[-1200:]
-    full_prompt += (
+    full_prompt = prompt + (
         "\n\n上の条件に従って、この音声を日本語で忠実に全文書き起こししてください。"
         "要約、箇条書き、解説はしないでください。"
     )
@@ -497,27 +418,12 @@ def gemini_generate_audio_text(
         "generationConfig": {"temperature": 0},
     }
     url = (
-        "https://generativelanguage.googleapis.com/v1beta/models/"
-        + model
-        + ":generateContent?key="
-        + api_key
+        "https://generativelanguage.googleapis.com/v1beta/models/" + model + ":generateContent?key=" + api_key
     )
-    request = urllib.request.Request(
-        url,
-        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-        method="POST",
-        headers={"Content-Type": "application/json"},
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=600) as response:
-            data = json.loads(response.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"Gemini API request failed: HTTP {exc.code}: {detail}") from exc
-
+    data = post("Gemini", url, payload, {})
     candidates = data.get("candidates") or []
     if not candidates:
-        raise RuntimeError(f"Gemini API returned no candidates: {data}")
+        raise RuntimeError("Gemini API returned no candidates")
     parts = candidates[0].get("content", {}).get("parts", [])
     text = "\n".join(part.get("text", "") for part in parts).strip()
     return strip_transcript_wrapping(text)
@@ -540,61 +446,134 @@ def strip_transcript_wrapping(text: str) -> str:
     return text
 
 
-def command_gemini(args: argparse.Namespace) -> None:
-    api_key = load_gemini_api_key(args.api_key_pdf)
-    print("Gemini API key loaded (redacted).")
+def openai_transcribe_file(
+    path: Path,
+    *,
+    api_key: str,
+    model: str,
+    prompt: str,
+) -> str:
+    boundary = f"----codex-{uuid.uuid4().hex}"
+    fields = {"model": model, "language": "ja", "response_format": "json", "prompt": prompt}
+    parts = [
+        f'--{boundary}\r\nContent-Disposition: form-data; name="{key}"\r\n\r\n{value}\r\n'.encode()
+        for key, value in fields.items()
+    ]
+    parts.extend(
+        [
+            (
+                f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{path.name}"\r\n'
+                "Content-Type: audio/wav\r\n\r\n"
+            ).encode(),
+            path.read_bytes(),
+            f"\r\n--{boundary}--\r\n".encode(),
+        ]
+    )
+    data = post(
+        "OpenAI",
+        "https://api.openai.com/v1/audio/transcriptions",
+        b"".join(parts),
+        {"Authorization": f"Bearer {api_key}", "Content-Type": f"multipart/form-data; boundary={boundary}"},
+    )
+    text: str = data["text"]
+    return text.strip()
 
-    work_dir = args.output_prefix.parent / f"{args.output_prefix.name}_work"
-    work_dir.mkdir(parents=True, exist_ok=True)
-    inputs = audio_inputs(args, work_dir)
-    chunks = []
-    previous_text = ""
-    started = time.time()
 
-    for item in inputs:
-        print(f"Gemini {args.model}: {item['name']} {fmt_ts(item['start'])}-{fmt_ts(item['end'])}")
-        text = gemini_generate_audio_text(
-            item["path"],
-            api_key=api_key,
-            model=args.model,
-            prompt=args.prompt,
-            previous_text=previous_text if args.use_previous_context else "",
-        )
-        previous_text = text
-        chunks.append(
+def openai_postprocess(
+    text: str,
+    *,
+    api_key: str,
+    model: str,
+    prompt: str,
+) -> str:
+    user_prompt = "専門語・固有語候補:\n" + prompt + "\n\n以下の書き起こしを校正してください:\n" + text
+    data = post(
+        "OpenAI",
+        "https://api.openai.com/v1/chat/completions",
+        {
+            "model": model,
+            "temperature": 0,
+            "messages": [
+                {"role": "system", "content": POSTPROCESS_SYSTEM_PROMPT},
+                {"role": "user", "content": user_prompt},
+            ],
+        },
+        {"Authorization": f"Bearer {api_key}"},
+    )
+    corrected: str = data["choices"][0]["message"]["content"]
+    return corrected.strip()
+
+
+class Transcription:
+    """Prepare the audio once, then time recognition and save all three formats."""
+
+    def __init__(self, args: argparse.Namespace, backend: str) -> None:
+        self.inputs = audio_inputs(args)
+        self.prefix: Path = args.output_prefix
+        self.model: str = args.model
+        self.backend = backend
+        self.started = time.perf_counter()
+
+    def run(self, recognize: Callable[[AudioInput], Transcript], **metadata: object) -> None:
+        chunks = []
+        for item in self.inputs:
+            print(
+                f"{self.backend} {self.model}: {item['name']} {fmt_ts(item['start'])}-{fmt_ts(item['end'])}"
+            )
+            chunks.append({**item, "path": str(item["path"]), **recognize(item)})
+
+        write_outputs(
+            self.prefix,
             {
-                **item,
-                "path": str(item["path"]),
-                "text": text,
-                "timestamp_source": "chunk",
-            }
+                "backend": self.backend,
+                "model": self.model,
+                "created_at": dt.datetime.now(dt.UTC).isoformat(),
+                "elapsed_seconds": time.perf_counter() - self.started,
+                **metadata,
+                "chunks": chunks,
+            },
         )
 
-    result = {
-        "backend": "gemini",
-        "model": args.model,
-        "created_at": dt.datetime.now(dt.timezone.utc).isoformat(),
-        "elapsed_seconds": time.time() - started,
-        "prompt": args.prompt,
-        "chunks": chunks,
-    }
-    write_outputs(args.output_prefix, result)
+
+def command_prompted(args: argparse.Namespace) -> None:
+    metadata = {"prompt": args.prompt}
+    if args.command == "openai":
+        api_key = os.getenv("OPENAI_API_KEY") or ""
+        if not api_key:
+            raise SystemExit("OPENAI_API_KEY is not set.")
+        generate = openai_transcribe_file
+        metadata["postprocess_model"] = args.text_model if args.postprocess else None
+    else:
+        api_key = load_gemini_api_key(args.api_key_pdf)
+        generate = gemini_generate_audio_text
+    previous = ""
+
+    def recognize(item: AudioInput) -> Transcript:
+        nonlocal previous
+        prompt = args.prompt
+        if args.use_previous_context and previous:
+            prompt += "\n直前の書き起こし文脈:\n" + previous[-1200:]
+        text = generate(item["path"], api_key=api_key, model=args.model, prompt=prompt)
+        result = Transcript(text=text, timestamp_source="chunk")
+        if args.command == "openai":
+            result["raw_text"] = text
+            if args.postprocess:
+                print(f"Post-process {item['name']} with {args.text_model}")
+                result["text"] = openai_postprocess(
+                    text, api_key=api_key, model=args.text_model, prompt=args.prompt
+                )
+        previous = result["text"]
+        return result
+
+    Transcription(args, args.command).run(recognize, **metadata)
 
 
 def command_deepgram(args: argparse.Namespace) -> None:
     api_key = load_deepgram_api_key(args.api_key_file)
-    print("Deepgram API key loaded (redacted).")
     keyterms = [] if args.no_default_keyterms else list(DEFAULT_TERMS)
-    keyterms.extend(args.keyterm or [])
+    keyterms.extend(args.keyterm)
 
-    work_dir = args.output_prefix.parent / f"{args.output_prefix.name}_work"
-    work_dir.mkdir(parents=True, exist_ok=True)
-    inputs = audio_inputs(args, work_dir)
-    chunks = []
-    started = time.time()
-
-    for item in inputs:
-        print(f"Deepgram {args.model}: {item['name']} {fmt_ts(item['start'])}-{fmt_ts(item['end'])}")
+    def recognize(item: AudioInput) -> Transcript:
         data = deepgram_transcribe_file(
             item["path"],
             api_key=api_key,
@@ -609,211 +588,58 @@ def command_deepgram(args: argparse.Namespace) -> None:
         words = alternative.get("words") or []
         segments = segments_from_deepgram_words(
             words,
-            chunk_start=float(item["start"]),
-            chunk_end=float(item["end"]),
+            chunk_start=item["start"],
+            chunk_end=item["end"],
             fallback_text=text,
             joiner="" if args.language.lower().startswith("ja") else " ",
         )
-        chunks.append(
-            {
-                **item,
-                "path": str(item["path"]),
-                "text": text,
-                "segments": segments,
-                "raw_response": data,
-                "timestamp_source": "word",
-            }
+        return Transcript(
+            text=text, segments=segments, raw_response=data, timestamp_source="word" if words else "chunk"
         )
 
-    result = {
-        "backend": "deepgram",
-        "model": args.model,
-        "language": args.language,
-        "keyterms": keyterms,
-        "created_at": dt.datetime.now(dt.timezone.utc).isoformat(),
-        "elapsed_seconds": time.time() - started,
-        "chunks": chunks,
-    }
-    write_outputs(args.output_prefix, result)
-
-
-def openai_transcribe_file(
-    path: Path,
-    *,
-    api_key: str,
-    model: str,
-    prompt: str,
-    previous_text: str,
-) -> str:
-    full_prompt = prompt
-    if previous_text:
-        full_prompt += "\n直前の書き起こし文脈:\n" + previous_text[-1200:]
-    response = multipart_post(
-        "https://api.openai.com/v1/audio/transcriptions",
-        api_key=api_key,
-        fields={
-            "model": model,
-            "language": "ja",
-            "response_format": "json",
-            "prompt": full_prompt,
-        },
-        file_field="file",
-        file_path=path,
-    )
-    data = json.loads(response.decode("utf-8"))
-    return data.get("text", "").strip()
-
-
-def openai_postprocess(
-    text: str,
-    *,
-    api_key: str,
-    model: str,
-    prompt: str,
-) -> str:
-    user_prompt = (
-        "専門語・固有語候補:\n"
-        + prompt
-        + "\n\n以下の書き起こしを校正してください:\n"
-        + text
-    )
-    data = json_post(
-        "https://api.openai.com/v1/chat/completions",
-        api_key=api_key,
-        payload={
-            "model": model,
-            "temperature": 0,
-            "messages": [
-                {"role": "system", "content": POSTPROCESS_SYSTEM_PROMPT},
-                {"role": "user", "content": user_prompt},
-            ],
-        },
-    )
-    return data["choices"][0]["message"]["content"].strip()
-
-
-def command_openai(args: argparse.Namespace) -> None:
-    api_key = os.getenv("OPENAI_API_KEY")
-    if not api_key:
-        raise SystemExit("OPENAI_API_KEY is not set.")
-
-    work_dir = args.output_prefix.parent / f"{args.output_prefix.name}_work"
-    work_dir.mkdir(parents=True, exist_ok=True)
-    inputs = audio_inputs(args, work_dir)
-    chunks = []
-    previous_text = ""
-    started = time.time()
-
-    for item in inputs:
-        print(f"OpenAI transcribe {item['name']} {fmt_ts(item['start'])}-{fmt_ts(item['end'])}")
-        raw_text = openai_transcribe_file(
-            item["path"],
-            api_key=api_key,
-            model=args.model,
-            prompt=args.prompt,
-            previous_text=previous_text if args.use_previous_context else "",
-        )
-        final_text = raw_text
-        if args.postprocess:
-            print(f"Post-process {item['name']} with {args.text_model}")
-            final_text = openai_postprocess(
-                raw_text,
-                api_key=api_key,
-                model=args.text_model,
-                prompt=args.prompt,
-            )
-        previous_text = final_text
-        chunks.append(
-            {
-                **item,
-                "path": str(item["path"]),
-                "raw_text": raw_text,
-                "text": final_text,
-                "timestamp_source": "chunk",
-            }
-        )
-
-    result = {
-        "backend": "openai",
-        "model": args.model,
-        "postprocess_model": args.text_model if args.postprocess else None,
-        "created_at": dt.datetime.now(dt.timezone.utc).isoformat(),
-        "elapsed_seconds": time.time() - started,
-        "prompt": args.prompt,
-        "chunks": chunks,
-    }
-    write_outputs(args.output_prefix, result)
+    Transcription(args, "deepgram").run(recognize, language=args.language, keyterms=keyterms)
 
 
 def command_local(args: argparse.Namespace) -> None:
-    from faster_whisper import BatchedInferencePipeline, WhisperModel
+    from faster_whisper import BatchedInferencePipeline, WhisperModel  # type: ignore[import-untyped]
 
-    work_dir = args.output_prefix.parent / f"{args.output_prefix.name}_work"
-    work_dir.mkdir(parents=True, exist_ok=True)
-    inputs = audio_inputs(args, work_dir)
-    started = time.time()
-
+    job = Transcription(args, "faster-whisper")
     model = WhisperModel(args.model, device=args.device, compute_type=args.compute_type)
-    transcriber: Any = model
-    if args.batch_size > 1:
-        transcriber = BatchedInferencePipeline(model=model)
-
-    chunks = []
-    for item in inputs:
-        print(
-            f"Local {args.model} on {args.device}: "
-            f"{item['name']} {fmt_ts(item['start'])}-{fmt_ts(item['end'])}"
-        )
-        kwargs = dict(
-            language="ja",
-            beam_size=args.beam_size,
-            vad_filter=True,
-            condition_on_previous_text=args.condition_on_previous_text,
-            hotwords=" ".join(DEFAULT_TERMS),
-        )
-        if args.batch_size > 1:
-            kwargs["batch_size"] = args.batch_size
-        segments_iter, info = transcriber.transcribe(str(item["path"]), **kwargs)
-        segments = []
-        text_parts = []
-        for seg in segments_iter:
-            text = seg.text.strip()
-            if not text:
-                continue
-            start = item["start"] + float(seg.start)
-            end = item["start"] + float(seg.end)
-            segments.append({"start": start, "end": end, "text": text})
-            text_parts.append(text)
-        chunks.append(
-            {
-                **item,
-                "path": str(item["path"]),
-                "text": "\n".join(text_parts),
-                "segments": segments,
-                "language": getattr(info, "language", None),
-                "language_probability": getattr(info, "language_probability", None),
-                "timestamp_source": "segment",
-            }
-        )
-
-    result = {
-        "backend": "faster-whisper",
-        "model": args.model,
-        "device": args.device,
-        "compute_type": args.compute_type,
-        "created_at": dt.datetime.now(dt.timezone.utc).isoformat(),
-        "elapsed_seconds": time.time() - started,
-        "chunks": chunks,
+    options = {
+        "language": "ja",
+        "beam_size": args.beam_size,
+        "vad_filter": True,
+        "condition_on_previous_text": args.condition_on_previous_text,
+        "hotwords": " ".join(DEFAULT_TERMS),
     }
-    write_outputs(args.output_prefix, result)
+    if args.batch_size > 1:
+        model = BatchedInferencePipeline(model=model)
+        options["batch_size"] = args.batch_size
+
+    def recognize(item: AudioInput) -> Transcript:
+        parts, info = model.transcribe(str(item["path"]), **options)
+        segments = [
+            Segment(start=item["start"] + part.start, end=item["start"] + part.end, text=part.text.strip())
+            for part in parts
+            if part.text.strip()
+        ]
+        return Transcript(
+            text="\n".join(seg["text"] for seg in segments),
+            segments=segments,
+            timestamp_source="segment",
+            language=info.language,
+            language_probability=info.language_probability,
+        )
+
+    job.run(recognize, device=args.device, compute_type=args.compute_type)
 
 
 def command_google(args: argparse.Namespace) -> None:
     try:
         from google.api_core.client_options import ClientOptions
-        from google.cloud import storage
         from google.cloud.speech_v2 import SpeechClient
         from google.cloud.speech_v2.types import cloud_speech
+        from google.cloud.storage import Client as StorageClient  # type: ignore[import-untyped]
     except ImportError as exc:
         raise SystemExit(
             "Google dependencies are missing. Install: "
@@ -825,32 +651,23 @@ def command_google(args: argparse.Namespace) -> None:
     if not project or not bucket_name:
         raise SystemExit("Set GOOGLE_CLOUD_PROJECT and GOOGLE_CLOUD_STORAGE_BUCKET.")
 
-    work_dir = args.output_prefix.parent / f"{args.output_prefix.name}_work"
-    work_dir.mkdir(parents=True, exist_ok=True)
-    inputs = audio_inputs(args, work_dir)
-    storage_client = storage.Client(project=project)
-    bucket = storage_client.bucket(bucket_name)
-    if args.location == "global":
-        speech_client = SpeechClient()
-    else:
-        speech_client = SpeechClient(
-            client_options=ClientOptions(api_endpoint=f"{args.location}-speech.googleapis.com")
-        )
+    bucket = StorageClient(project=project).bucket(bucket_name)
+    options = None
+    if args.location != "global":
+        options = ClientOptions(api_endpoint=f"{args.location}-speech.googleapis.com")
+    client = SpeechClient(client_options=options)
+    config = cloud_speech.RecognitionConfig(
+        auto_decoding_config=cloud_speech.AutoDetectDecodingConfig(),
+        language_codes=["ja-JP"],
+        model=args.model,
+    )
+    strategy = cloud_speech.BatchRecognizeRequest.ProcessingStrategy
 
-    chunks = []
-    started = time.time()
-    for item in inputs:
-        object_name = f"{args.gcs_prefix.strip('/')}/{Path(item['path']).name}"
-        blob = bucket.blob(object_name)
-        print(f"Upload {item['path']} to gs://{bucket_name}/{object_name}")
-        blob.upload_from_filename(str(item["path"]))
+    def recognize(item: AudioInput) -> Transcript:
+        object_name = f"{args.gcs_prefix.strip('/')}/{item['path'].name}"
         uri = f"gs://{bucket_name}/{object_name}"
-
-        config = cloud_speech.RecognitionConfig(
-            auto_decoding_config=cloud_speech.AutoDetectDecodingConfig(),
-            language_codes=["ja-JP"],
-            model=args.model,
-        )
+        print(f"Upload {item['path']} to {uri}")
+        bucket.blob(object_name).upload_from_filename(str(item["path"]))
         request = cloud_speech.BatchRecognizeRequest(
             recognizer=f"projects/{project}/locations/{args.location}/recognizers/_",
             config=config,
@@ -858,71 +675,42 @@ def command_google(args: argparse.Namespace) -> None:
             recognition_output_config=cloud_speech.RecognitionOutputConfig(
                 inline_response_config=cloud_speech.InlineOutputConfig(),
             ),
+            processing_strategy=strategy.DYNAMIC_BATCHING
+            if args.dynamic_batch
+            else strategy.PROCESSING_STRATEGY_UNSPECIFIED,
         )
-        if args.dynamic_batch:
-            request.processing_strategy = (
-                cloud_speech.BatchRecognizeRequest.ProcessingStrategy.DYNAMIC_BATCHING
-            )
-        print(f"Google {args.model}: {item['name']} {fmt_ts(item['start'])}-{fmt_ts(item['end'])}")
-        operation = speech_client.batch_recognize(request=request)
-        response = operation.result(timeout=args.timeout)
-        transcript = response.results[uri].transcript
-        text_parts = []
-        segments = []
+        operation = client.batch_recognize(request=request)
+        response: cloud_speech.BatchRecognizeResponse = operation.result(timeout=args.timeout)  # type: ignore[no-untyped-call]
+        file = response.results.get(uri)
+        if file is None or file.error.code or ("inline_result" not in file and "transcript" not in file):
+            raise RuntimeError(f"Google recognition failed for {item['name']}")
+        transcript = file.inline_result.transcript if "inline_result" in file else file.transcript
+        segments: list[Segment] = []
         cursor = item["start"]
-        saw_offsets = False
         for result in transcript.results:
-            if not result.alternatives:
+            if not result.alternatives or not (text := result.alternatives[0].transcript.strip()):
                 continue
-            text = result.alternatives[0].transcript.strip()
-            if not text:
-                continue
-            end = cursor
-            if getattr(result, "result_end_offset", None):
-                saw_offsets = True
-                offset = result.result_end_offset
-                if hasattr(offset, "total_seconds"):
-                    end = item["start"] + offset.total_seconds()
-                elif hasattr(offset, "seconds") and hasattr(offset, "nanos"):
-                    end = item["start"] + float(offset.seconds) + float(offset.nanos) / 1e9
-                elif hasattr(offset, "ToTimedelta"):
-                    end = item["start"] + offset.ToTimedelta().total_seconds()
-            segments.append({"start": cursor, "end": max(end, cursor + 0.1), "text": text})
+            offset = result.result_end_offset
+            end = item["start"] + offset.total_seconds() if offset else cursor
+            segments.append(Segment(start=cursor, end=max(end, cursor + 0.1), text=text))
             cursor = max(end, cursor)
-            text_parts.append(text)
-        if text_parts and not saw_offsets:
-            segments = [
-                {
-                    "start": float(item["start"]),
-                    "end": float(item["end"]),
-                    "text": "\n".join(text_parts),
-                }
-            ]
-        chunks.append(
-            {
-                **item,
-                "path": str(item["path"]),
-                "gcs_uri": uri,
-                "text": "\n".join(text_parts),
-                "segments": segments,
-                "timestamp_source": "google_result",
-            }
+        text = "\n".join(seg["text"] for seg in segments)
+        if text and cursor == item["start"]:
+            segments = [Segment(start=cursor, end=item["end"], text=text)]
+        return Transcript(
+            text=text,
+            segments=segments,
+            gcs_uri=uri,
+            timestamp_source="google_result" if cursor > item["start"] else "chunk",
         )
 
-    result = {
-        "backend": "google-cloud-speech",
-        "model": args.model,
-        "location": args.location,
-        "dynamic_batch": args.dynamic_batch,
-        "created_at": dt.datetime.now(dt.timezone.utc).isoformat(),
-        "elapsed_seconds": time.time() - started,
-        "chunks": chunks,
-    }
-    write_outputs(args.output_prefix, result)
+    Transcription(args, "google-cloud-speech").run(
+        recognize, location=args.location, dynamic_batch=args.dynamic_batch
+    )
 
 
-def segments_from_result(result: dict[str, Any]) -> list[dict[str, Any]]:
-    segments = []
+def segments_from_result(result: dict[str, Any]) -> list[Segment]:
+    segments: list[Segment] = []
     for chunk in result.get("chunks", []):
         if chunk.get("segments"):
             segments.extend(chunk["segments"])
@@ -959,11 +747,7 @@ def write_outputs(prefix: Path, result: dict[str, Any]) -> None:
 
     with srt_path.open("w", encoding="utf-8") as srt:
         for idx, seg in enumerate(segments, 1):
-            srt.write(
-                f"{idx}\n"
-                f"{fmt_ts(seg['start'], ',')} --> {fmt_ts(seg['end'], ',')}\n"
-                f"{seg['text']}\n\n"
-            )
+            srt.write(f"{idx}\n{fmt_ts(seg['start'], ',')} --> {fmt_ts(seg['end'], ',')}\n{seg['text']}\n\n")
 
     result["segments"] = segments
     with json_path.open("w", encoding="utf-8") as out:
@@ -975,12 +759,19 @@ def write_outputs(prefix: Path, result: dict[str, Any]) -> None:
 
 
 def command_report(args: argparse.Namespace) -> None:
-    rows = []
+    table = [
+        "# Transcription Comparison Report\n",
+        "| file | backend | model | elapsed_sec | suspicious_total |",
+        "| --- | --- | --- | ---: | ---: |",
+    ]
+    patterns = ["\n## Suspicious Patterns\n"]
+    terms = ["## Term Hits\n"]
     for path in args.jsons:
-        with path.open(encoding="utf-8") as f:
-            data = json.load(f)
-        text = "\n".join(seg["text"] for seg in data.get("segments", []))
-        term_hits = {term: text.count(term) for term in DEFAULT_TERMS}
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or not {"segments", "chunks"}.intersection(data):
+            raise ValueError(f"Expected a transcript with segments or chunks: {path}")
+        segments = data.get("segments") or segments_from_result(data)
+        text = "\n".join(seg["text"] for seg in segments)
         suspicious = {
             "AFD_loop": len(re.findall(r"(AFDと、\s*){3,}", text)),
             "特命": text.count("特命"),
@@ -988,41 +779,33 @@ def command_report(args: argparse.Namespace) -> None:
             "前迷惑": text.count("前迷惑"),
             "empty_or_short": int(len(text) < 100),
         }
-        rows.append((path, data, term_hits, suspicious))
+        table.append(
+            f"| {path} | {data.get('backend')} | {data.get('model')} | "
+            f"{float(data.get('elapsed_seconds') or 0):.1f} | {sum(suspicious.values())} |"
+        )
+        patterns.append(f"### {path}\n")
+        patterns.extend(f"- {key}: {count}" for key, count in suspicious.items())
+        patterns.append("")
+        terms.append(f"### {path}\n")
+        terms.extend(f"- {term}: {text.count(term)}" for term in DEFAULT_TERMS if term in text)
+        terms.append("")
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    with args.output.open("w", encoding="utf-8") as md:
-        md.write("# Transcription Comparison Report\n\n")
-        md.write("| file | backend | model | elapsed_sec | suspicious_total |\n")
-        md.write("| --- | --- | --- | ---: | ---: |\n")
-        for path, data, _terms, suspicious in rows:
-            md.write(
-                f"| {path} | {data.get('backend')} | {data.get('model')} | "
-                f"{float(data.get('elapsed_seconds') or 0):.1f} | "
-                f"{sum(suspicious.values())} |\n"
-            )
-        md.write("\n## Suspicious Patterns\n\n")
-        for path, _data, _terms, suspicious in rows:
-            md.write(f"### {path}\n\n")
-            for key, count in suspicious.items():
-                md.write(f"- {key}: {count}\n")
-            md.write("\n")
-        md.write("## Term Hits\n\n")
-        for path, _data, terms, _suspicious in rows:
-            md.write(f"### {path}\n\n")
-            for term, count in terms.items():
-                if count:
-                    md.write(f"- {term}: {count}\n")
-            md.write("\n")
+    args.output.write_text("\n".join(table + patterns + terms) + "\n", encoding="utf-8")
     print(f"Wrote {args.output}")
 
 
-def add_common_input_args(parser: argparse.ArgumentParser) -> None:
+def add_common_input_args(
+    parser: argparse.ArgumentParser,
+    command: Callable[[argparse.Namespace], None],
+    chunk_seconds: float = 600.0,
+) -> None:
+    parser.set_defaults(func=command)
     parser.add_argument("--audio", type=Path, default=DEFAULT_AUDIO)
     parser.add_argument("--input-mode", choices=["samples", "full"], default="samples")
     parser.add_argument("--samples-dir", type=Path, default=DEFAULT_OUTPUT_DIR / "samples")
     parser.add_argument("--output-prefix", type=Path, required=True)
-    parser.add_argument("--chunk-seconds", type=float, default=600.0)
+    parser.add_argument("--chunk-seconds", type=audio_seconds, default=chunk_seconds)
     parser.add_argument("--no-quiet-boundaries", action="store_true")
 
 
@@ -1033,7 +816,7 @@ def build_parser() -> argparse.ArgumentParser:
     samples = sub.add_parser("make-samples", help="Create three representative WAV samples.")
     samples.add_argument("--audio", type=Path, default=DEFAULT_AUDIO)
     samples.add_argument("--outdir", type=Path, default=DEFAULT_OUTPUT_DIR / "samples")
-    samples.add_argument("--sample-seconds", type=float, default=300.0)
+    samples.add_argument("--sample-seconds", type=audio_seconds, default=300.0)
     samples.add_argument(
         "--sample-starts",
         help="Comma-separated starts in seconds or HH:MM:SS. Default: beginning, middle, ending.",
@@ -1041,26 +824,24 @@ def build_parser() -> argparse.ArgumentParser:
     samples.set_defaults(func=write_sample_set)
 
     openai = sub.add_parser("openai", help="Transcribe with OpenAI gpt-4o-transcribe.")
-    add_common_input_args(openai)
+    add_common_input_args(openai, command_prompted)
     openai.add_argument("--model", default="gpt-4o-transcribe")
     openai.add_argument("--text-model", default=os.getenv("OPENAI_TEXT_MODEL", "gpt-4.1"))
     openai.add_argument("--prompt", default=DEFAULT_PROMPT)
     openai.add_argument("--postprocess", action="store_true")
     openai.add_argument("--use-previous-context", action="store_true")
-    openai.set_defaults(func=command_openai)
 
     local = sub.add_parser("local", help="Transcribe with faster-whisper, suitable for RTX/CUDA.")
-    add_common_input_args(local)
+    add_common_input_args(local, command_local)
     local.add_argument("--model", default="large-v3")
     local.add_argument("--device", default="cuda")
     local.add_argument("--compute-type", default="float16")
     local.add_argument("--beam-size", type=int, default=5)
     local.add_argument("--batch-size", type=int, default=1)
     local.add_argument("--condition-on-previous-text", action="store_true")
-    local.set_defaults(func=command_local)
 
     google = sub.add_parser("google", help="Transcribe with Google Cloud Speech-to-Text chirp_3.")
-    add_common_input_args(google)
+    add_common_input_args(google, command_google)
     google.add_argument("--model", default="chirp_3")
     google.add_argument("--project")
     google.add_argument("--bucket")
@@ -1068,18 +849,16 @@ def build_parser() -> argparse.ArgumentParser:
     google.add_argument("--gcs-prefix", default="high_accuracy_transcribe")
     google.add_argument("--timeout", type=int, default=3600)
     google.add_argument("--dynamic-batch", action="store_true")
-    google.set_defaults(func=command_google)
 
     gemini = sub.add_parser("gemini", help="Transcribe with Gemini API audio input.")
-    add_common_input_args(gemini)
+    add_common_input_args(gemini, command_prompted, chunk_seconds=300.0)
     gemini.add_argument("--model", default="gemini-2.5-flash")
     gemini.add_argument("--api-key-pdf", type=Path, default=DEFAULT_GEMINI_KEY_PDF)
     gemini.add_argument("--prompt", default=DEFAULT_PROMPT)
     gemini.add_argument("--use-previous-context", action="store_true")
-    gemini.set_defaults(func=command_gemini, chunk_seconds=300.0)
 
     deepgram = sub.add_parser("deepgram", help="Transcribe with Deepgram Nova-3.")
-    add_common_input_args(deepgram)
+    add_common_input_args(deepgram, command_deepgram, chunk_seconds=540.0)
     deepgram.add_argument("--model", default="nova-3")
     deepgram.add_argument("--language", default="ja")
     deepgram.add_argument("--api-key-file", type=Path, default=DEFAULT_DEEPGRAM_KEY_FILE)
@@ -1087,7 +866,6 @@ def build_parser() -> argparse.ArgumentParser:
     deepgram.add_argument("--punctuate", action=argparse.BooleanOptionalAction, default=True)
     deepgram.add_argument("--keyterm", action="append", default=[])
     deepgram.add_argument("--no-default-keyterms", action="store_true")
-    deepgram.set_defaults(func=command_deepgram, chunk_seconds=540.0)
 
     report = sub.add_parser("report", help="Create a comparison report from output JSON files.")
     report.add_argument("--jsons", type=Path, nargs="+", required=True)
